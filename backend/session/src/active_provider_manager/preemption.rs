@@ -218,28 +218,35 @@ impl ActiveProviderManager {
         params: &AcquireProviderParams<'_>,
     ) -> Option<ProviderHandle> {
         if let Some(owner) = params.session_owner() {
+            // PATCH: a continuing live-HLS session already holds a counted slot on its pinned
+            // provider (the manifest/start request). Its follow-up segment/manifest requests must
+            // NOT consume another slot, otherwise max_connections: 1 blocks the whole session
+            // ("Provider ... is exhausted" -> 503 -> stuttering). Allocate them uncounted.
+            let is_hls_continuation = matches!(
+                params.lease.map(|l| l.kind),
+                Some(tuliprox_core::model::PlaybackKind::LiveHls)
+            );
+            let try_uncounted = |provider: &Arc<str>| -> Option<ProviderHandle> {
+                if !is_hls_continuation {
+                    return None;
+                }
+                let mut uncounted = ProviderAllocationGuard::new(
+                    self.providers.acquire_exact_connection_uncounted(provider),
+                );
+                if matches!(uncounted.allocation(), ProviderAllocation::Exhausted) {
+                    return None;
+                }
+                debug_if_enabled!(
+                    "HLS session continuation on pinned provider {} (uncounted) owner={}",
+                    sanitize_sensitive_info(provider),
+                    sanitize_sensitive_info(owner)
+                );
+                Some(self.register_allocation(uncounted.take(), params))
+            };
             match self.owner_provider_pin(provider_or_input_name, owner) {
                 Some(OwnerProviderPin::Reserved(reserved_provider)) => {
-                    // PATCH: a continuing live-HLS session already holds a counted slot on its
-                    // pinned provider (the manifest/start request). Its follow-up segment/manifest
-                    // requests must NOT consume another slot, otherwise max_connections: 1 blocks
-                    // the whole session ("Provider ... is exhausted"). Allocate them uncounted.
-                    let is_hls_continuation = matches!(
-                        params.lease.map(|l| l.kind),
-                        Some(tuliprox_core::model::PlaybackKind::LiveHls)
-                    );
-                    if is_hls_continuation {
-                        let mut uncounted = ProviderAllocationGuard::new(
-                            self.providers.acquire_exact_connection_uncounted(&reserved_provider),
-                        );
-                        if !matches!(uncounted.allocation(), ProviderAllocation::Exhausted) {
-                            debug_if_enabled!(
-                                "HLS session continuation on pinned provider {} (uncounted) owner={}",
-                                sanitize_sensitive_info(&reserved_provider),
-                                sanitize_sensitive_info(owner)
-                            );
-                            return Some(self.register_allocation(uncounted.take(), params));
-                        }
+                    if let Some(handle) = try_uncounted(&reserved_provider) {
+                        return Some(handle);
                     }
                     return self.acquire_exact_connection_inner_no_preempt(&reserved_provider, allow_grace, params);
                 }
@@ -248,6 +255,11 @@ impl ActiveProviderManager {
                 // capacity: the lineup prefers any free slot over a grace over-allocation,
                 // so the preference must not force one either.
                 Some(OwnerProviderPin::Preferred(affinity_provider)) => {
+                    // PATCH: same as Reserved — during playback the pin is an affinity (TTL),
+                    // so HLS segment requests must stay uncounted there too.
+                    if let Some(handle) = try_uncounted(&affinity_provider) {
+                        return Some(handle);
+                    }
                     if let Some(handle) =
                         self.acquire_exact_connection_inner_no_preempt(&affinity_provider, false, params)
                     {
@@ -265,7 +277,17 @@ impl ActiveProviderManager {
                         sanitize_sensitive_info(owner)
                     );
                 }
-                None => {}
+                None => {
+                    // PATCH: no pin, but if a lease for this owner is still active somewhere,
+                    // the HLS continuation belongs to that provider and must stay uncounted.
+                    if is_hls_continuation {
+                        if let Some(affinity) = self.provider_affinity_for_owner(owner) {
+                            if let Some(handle) = try_uncounted(&affinity) {
+                                return Some(handle);
+                            }
+                        }
+                    }
+                }
             }
         }
 
