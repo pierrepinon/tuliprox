@@ -220,6 +220,27 @@ impl ActiveProviderManager {
         if let Some(owner) = params.session_owner() {
             match self.owner_provider_pin(provider_or_input_name, owner) {
                 Some(OwnerProviderPin::Reserved(reserved_provider)) => {
+                    // PATCH: a continuing live-HLS session already holds a counted slot on its
+                    // pinned provider (the manifest/start request). Its follow-up segment/manifest
+                    // requests must NOT consume another slot, otherwise max_connections: 1 blocks
+                    // the whole session ("Provider ... is exhausted"). Allocate them uncounted.
+                    let is_hls_continuation = matches!(
+                        params.lease.map(|l| l.kind),
+                        Some(tuliprox_core::model::PlaybackKind::LiveHls)
+                    );
+                    if is_hls_continuation {
+                        let mut uncounted = ProviderAllocationGuard::new(
+                            self.providers.acquire_exact_connection_uncounted(&reserved_provider),
+                        );
+                        if !matches!(uncounted.allocation(), ProviderAllocation::Exhausted) {
+                            debug_if_enabled!(
+                                "HLS session continuation on pinned provider {} (uncounted) owner={}",
+                                sanitize_sensitive_info(&reserved_provider),
+                                sanitize_sensitive_info(owner)
+                            );
+                            return Some(self.register_allocation(uncounted.take(), params));
+                        }
+                    }
                     return self.acquire_exact_connection_inner_no_preempt(&reserved_provider, allow_grace, params);
                 }
                 // A continuing playback whose reconnect lease lapsed during a request gap

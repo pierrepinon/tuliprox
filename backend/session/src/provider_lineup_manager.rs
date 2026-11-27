@@ -951,6 +951,7 @@ impl ProviderLineupManager {
     fn log_allocation(allocation: &ProviderAllocation) {
         match allocation {
             ProviderAllocation::Exhausted => {}
+            ProviderAllocation::Uncounted(_) => {}
             ProviderAllocation::Available(ref cfg) | ProviderAllocation::GracePeriod(ref cfg) => {
                 debug_if_enabled!(
                     "Using provider {} (pool user: {}, max_connections: {})",
@@ -979,6 +980,17 @@ impl ProviderLineupManager {
         };
         Self::log_allocation(&allocation);
         allocation
+    }
+
+    /// Acquire the requested provider account WITHOUT consuming a capacity slot.
+    /// Used for continuations of a playback session that already holds a counted slot
+    /// on this provider (e.g. HLS segment requests of a pinned live session).
+    pub fn acquire_exact_connection_uncounted(&self, provider_name: &Arc<str>) -> ProviderAllocation {
+        let snapshot = self.snapshot.load_full();
+        match Self::get_provider_config_by_name(provider_name, &snapshot.providers) {
+            None => ProviderAllocation::Exhausted,
+            Some((_lineup, config)) => config.try_allocate_uncounted(),
+        }
     }
 
     /// Acquire a provider connection, optionally allowing provider-side grace allocations.

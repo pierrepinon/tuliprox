@@ -35,6 +35,9 @@ pub enum ProviderAllocation {
     Exhausted,
     Available(Arc<ProviderConfig>),
     GracePeriod(Arc<ProviderConfig>),
+    /// Continuation of an already-counted playback session (e.g. HLS segment requests
+    /// of a live session): does not touch `current_connections` on allocate or release.
+    Uncounted(Arc<ProviderConfig>),
 }
 
 impl ProviderAllocation {
@@ -46,7 +49,7 @@ impl ProviderAllocation {
     pub fn provider(&self) -> Option<&Arc<ProviderConfig>> {
         match self {
             Self::Exhausted => None,
-            Self::Available(config) | Self::GracePeriod(config) => Some(config),
+            Self::Available(config) | Self::GracePeriod(config) | Self::Uncounted(config) => Some(config),
         }
     }
 
@@ -55,6 +58,7 @@ impl ProviderAllocation {
             ProviderAllocation::Exhausted => "exhausted",
             ProviderAllocation::Available(_) => "available",
             ProviderAllocation::GracePeriod(_) => "grace_period",
+            ProviderAllocation::Uncounted(_) => "uncounted",
         }
     }
 
@@ -62,30 +66,32 @@ impl ProviderAllocation {
 
     pub fn new_grace_period(config: Arc<ProviderConfig>) -> Self { ProviderAllocation::GracePeriod(config) }
 
+    pub fn new_uncounted(config: Arc<ProviderConfig>) -> Self { ProviderAllocation::Uncounted(config) }
+
     pub fn get_provider_name(&self) -> Option<Arc<str>> {
         match self {
             ProviderAllocation::Exhausted => None,
-            ProviderAllocation::Available(ref cfg) | ProviderAllocation::GracePeriod(ref cfg) => Some(cfg.name.clone()),
+            ProviderAllocation::Available(ref cfg) | ProviderAllocation::GracePeriod(ref cfg) | ProviderAllocation::Uncounted(ref cfg) => Some(cfg.name.clone()),
         }
     }
 
     pub fn get_provider_id(&self) -> Option<u16> {
         match self {
             ProviderAllocation::Exhausted => None,
-            ProviderAllocation::Available(ref cfg) | ProviderAllocation::GracePeriod(ref cfg) => Some(cfg.id),
+            ProviderAllocation::Available(ref cfg) | ProviderAllocation::GracePeriod(ref cfg) | ProviderAllocation::Uncounted(ref cfg) => Some(cfg.id),
         }
     }
 
     pub fn get_provider_config(&self) -> Option<Arc<ProviderConfig>> {
         match self {
             ProviderAllocation::Exhausted => None,
-            ProviderAllocation::Available(ref cfg) | ProviderAllocation::GracePeriod(ref cfg) => Some(Arc::clone(cfg)),
+            ProviderAllocation::Available(ref cfg) | ProviderAllocation::GracePeriod(ref cfg) | ProviderAllocation::Uncounted(ref cfg) => Some(Arc::clone(cfg)),
         }
     }
 
     pub fn release(&self) {
         match &self {
-            ProviderAllocation::Exhausted => {}
+            ProviderAllocation::Exhausted | ProviderAllocation::Uncounted(_) => {}
             ProviderAllocation::Available(config) | ProviderAllocation::GracePeriod(config) => {
                 config.release();
             }
@@ -95,6 +101,7 @@ impl ProviderAllocation {
     #[inline]
     pub fn is_unlimited_provider(&self) -> bool {
         matches!(self, Self::Available(c) | Self::GracePeriod(c) if c.is_unlimited())
+            || matches!(self, Self::Uncounted(_))
     }
 }
 
@@ -192,6 +199,7 @@ pub enum ProviderConfigAllocation {
     Exhausted,
     Available,
     GracePeriod,
+    Uncounted,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -503,6 +511,17 @@ impl ProviderConfig {
         ProviderConfigAllocation::GracePeriod
     }
 
+    /// Allocate without touching `current_connections`: for continuations of a playback
+    /// session that already holds a counted slot (e.g. HLS segment requests of a live
+    /// session pinned to this provider). Release of the returned allocation is a no-op.
+    fn try_allocate_uncounted(&self) -> ProviderConfigAllocation {
+        let guard = self.read_connection();
+        if self.is_account_blocked_with_connection(&guard) {
+            return ProviderConfigAllocation::Exhausted;
+        }
+        ProviderConfigAllocation::Uncounted
+    }
+
     // is intended to use with redirects, to cycle through provider
     // do not increment and connection counter!
     fn get_next(&self, grace: bool, grace_period_timeout_secs: u64) -> bool {
@@ -596,6 +615,16 @@ impl ProviderConfigWrapper {
             ProviderConfigAllocation::Available => ProviderAllocation::new_available(Arc::clone(&self.inner)),
             ProviderConfigAllocation::GracePeriod => ProviderAllocation::new_grace_period(Arc::clone(&self.inner)),
             ProviderConfigAllocation::Exhausted => ProviderAllocation::Exhausted,
+            ProviderConfigAllocation::Uncounted => ProviderAllocation::new_uncounted(Arc::clone(&self.inner)),
+        }
+    }
+
+    /// Allocate without consuming capacity: for session continuations (HLS segments)
+    /// of a playback that already holds a counted slot on this provider.
+    pub fn try_allocate_uncounted(&self) -> ProviderAllocation {
+        match self.inner.try_allocate_uncounted() {
+            ProviderConfigAllocation::Uncounted => ProviderAllocation::new_uncounted(Arc::clone(&self.inner)),
+            _ => ProviderAllocation::Exhausted,
         }
     }
 
@@ -604,6 +633,7 @@ impl ProviderConfigWrapper {
             ProviderConfigAllocation::Available => ProviderAllocation::new_available(Arc::clone(&self.inner)),
             ProviderConfigAllocation::GracePeriod => ProviderAllocation::new_grace_period(Arc::clone(&self.inner)),
             ProviderConfigAllocation::Exhausted => ProviderAllocation::Exhausted,
+            ProviderConfigAllocation::Uncounted => ProviderAllocation::Exhausted,
         }
     }
 
@@ -684,7 +714,28 @@ mod tests {
         ProviderConfig::new(&input, conn, cb)
     }
 
-    #[tokio::test]
+    #[test]
+    fn uncounted_allocation_does_not_consume_capacity() {
+        // max_connections: 1 — a first counted allocation fills the slot; an uncounted
+        // continuation (HLS segment of the same session) must still be granted and must
+        // not change the counter on allocate or release.
+        let wrapper = ProviderConfigWrapper::new(build_test_config(1));
+        assert!(matches!(wrapper.try_allocate(false, 0), ProviderAllocation::Available(_)));
+        assert_eq!(wrapper.config().get_current_connections(), 1);
+
+        let uncounted = wrapper.try_allocate_uncounted();
+        assert!(matches!(uncounted, ProviderAllocation::Uncounted(_)));
+        assert_eq!(wrapper.config().get_current_connections(), 1, "uncounted must not increment");
+
+        // a second counted allocation is now refused (slot taken by the first one)
+        assert!(matches!(wrapper.try_allocate(false, 0), ProviderAllocation::Exhausted));
+
+        // releasing the uncounted allocation must not free the counted slot
+        uncounted.release();
+        assert_eq!(wrapper.config().get_current_connections(), 1, "uncounted release must be a no-op");
+        assert!(matches!(wrapper.try_allocate(false, 0), ProviderAllocation::Exhausted));
+    }
+
     async fn release_does_not_touch_grace_for_unlimited_provider() {
         // For unlimited providers (max_connections == 0) the grace-reset branch in
         // `release` must be a no-op even if the fields contain non-default values.
