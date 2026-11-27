@@ -232,7 +232,7 @@ pub(super) async fn resolve_streaming_strategy_with_provider_handle(
                 let stream = create_provider_connections_exhausted_stream(&app_state.app_config, &[]);
                 ProviderStreamState::Custom { response: stream, reason: ProviderStreamCustomReason::ProviderExhausted }
             }
-            ProviderAllocation::Available(ref provider_cfg) | ProviderAllocation::GracePeriod(ref provider_cfg) => {
+            ProviderAllocation::Available(ref provider_cfg) | ProviderAllocation::GracePeriod(ref provider_cfg) | ProviderAllocation::Uncounted(ref provider_cfg) => {
                 // If a forced/pinned provider was requested but allocation fell back to another account,
                 // the session's stream_url still points to the old provider and cannot be accepted as-is;
                 // it must be resolved or rewritten for the newly allocated provider account.
