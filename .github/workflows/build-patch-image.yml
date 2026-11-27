@@ -1,0 +1,65 @@
+name: build-patch-image
+
+permissions:
+  contents: read
+  packages: write
+
+on:
+  push:
+    branches: [patch/hls-session-capacity-uncounted]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Install Rust tools
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cross,trunk,wasm-bindgen-cli,mdbook
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl,wasm32-unknown-unknown,wasm32-wasip2
+
+      - name: Install wasm tools 128
+        run: |
+          chmod +x ./bin/install_wasm_tools.sh
+          WASM_TOOLS_BIN="$(./bin/install_wasm_tools.sh 128)"
+          echo "${WASM_TOOLS_BIN}" >> "$GITHUB_PATH"
+
+      - name: Build frontend + docs
+        run: ./bin/build_fe.sh release
+
+      - name: Stage plugins
+        run: make plugins
+
+      - name: Build binary (musl, amd64)
+        run: |
+          cross build -p tuliprox --release --target x86_64-unknown-linux-musl --locked
+          mkdir -p docker/binaries
+          cp target/x86_64-unknown-linux-musl/release/tuliprox docker/binaries/tuliprox-x86_64-unknown-linux-musl
+
+      - name: Assemble docker context
+        run: |
+          rm -rf docker/web docker/resources docker/plugins
+          cp -r frontend/dist docker/web
+          cp -r resources docker/resources
+          cp -r target/staged-plugins docker/plugins
+
+      - name: Build + push image (ghcr.io/pierrepinon/tuliprox-alpine:patch-hls-capacity)
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.repository_owner }}" --password-stdin
+          cd docker
+          docker buildx create --use --name patchbuilder 2>/dev/null || docker buildx use patchbuilder
+          docker buildx build -f Dockerfile.manual --target alpine-final --platform linux/amd64 \
+            -t "ghcr.io/${{ github.repository_owner }}/tuliprox-alpine:patch-hls-capacity" \
+            --push .
