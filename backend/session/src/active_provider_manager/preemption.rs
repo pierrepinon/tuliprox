@@ -86,6 +86,26 @@ impl ActiveProviderManager {
         allow_grace: bool,
         params: &AcquireProviderParams<'_>,
     ) -> Option<ProviderHandle> {
+        // PATCH v3: a continuing live-HLS playback already holds a counted slot on this
+        // provider (its manifest/start request). Its follow-up segment/manifest requests
+        // arrive here pinned (force_provider / Reserved pin) and must NOT consume another
+        // slot, otherwise max_connections: 1 503s the whole session ("Provider ... is
+        // exhausted" on every segment). Allocate them uncounted.
+        if matches!(
+            params.lease.map(|l| l.kind),
+            Some(tuliprox_core::model::PlaybackKind::LiveHls)
+        ) {
+            let mut uncounted =
+                ProviderAllocationGuard::new(self.providers.acquire_exact_connection_uncounted(provider_name));
+            if !matches!(uncounted.allocation(), ProviderAllocation::Exhausted) {
+                debug_if_enabled!(
+                    "HLS session continuation on pinned provider {} (uncounted) owner={}",
+                    sanitize_sensitive_info(provider_name),
+                    sanitize_sensitive_info(params.session_owner().unwrap_or("?"))
+                );
+                return Some(self.register_allocation(uncounted.take(), params));
+            }
+        }
         let mut allocation = ProviderAllocationGuard::new(
             self.providers.acquire_exact_connection_with_grace_override(provider_name, allow_grace),
         );
