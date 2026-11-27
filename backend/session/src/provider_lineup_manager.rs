@@ -1296,6 +1296,7 @@ mod tests {
                 ProviderAllocation::GracePeriod(provider) => {
                     assert!(false, "Should available and not grace period: {}", provider.id)
                 }
+                ProviderAllocation::Uncounted(_) => assert!(false, "Unexpected uncounted allocation from lineup acquire"),
             }
         };
     }
@@ -1308,6 +1309,7 @@ mod tests {
                     assert!(false, "Should grace period and not available: {}", provider.id)
                 }
                 ProviderAllocation::GracePeriod(provider) => assert_eq!(provider.id, $provider_id),
+                ProviderAllocation::Uncounted(_) => assert!(false, "Unexpected uncounted allocation from lineup acquire"),
             }
         };
     }
@@ -1323,6 +1325,7 @@ mod tests {
                 ProviderAllocation::GracePeriod(provider) => {
                     assert!(false, "Should exhausted and not grace period: {}", provider.id)
                 }
+                ProviderAllocation::Uncounted(_) => assert!(false, "Unexpected uncounted allocation from lineup acquire"),
             }
         };
     }
@@ -1720,6 +1723,7 @@ mod tests {
                 Ok(ProviderAllocation::Exhausted) => exhausted += 1,
                 Ok(ProviderAllocation::Available(_)) => available += 1,
                 Ok(ProviderAllocation::GracePeriod(_)) => grace_period += 1,
+                Ok(ProviderAllocation::Uncounted(_)) => unreachable!("unexpected uncounted allocation from lineup acquire"),
                 Err(error) => unreachable!("allocation task failed: {error}"),
             }
         }

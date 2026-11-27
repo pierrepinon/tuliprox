@@ -86,36 +86,62 @@ impl ActiveProviderManager {
         allow_grace: bool,
         params: &AcquireProviderParams<'_>,
     ) -> Option<ProviderHandle> {
-        // PATCH v3: a continuing live-HLS playback already holds a counted slot on this
-        // provider (its manifest/start request). Its follow-up segment/manifest requests
-        // arrive here pinned (force_provider / Reserved pin) and must NOT consume another
-        // slot, otherwise max_connections: 1 503s the whole session ("Provider ... is
-        // exhausted" on every segment). Allocate them uncounted.
-        if matches!(
-            params.lease.map(|l| l.kind),
-            Some(tuliprox_core::model::PlaybackKind::LiveHls)
-        ) {
-            let mut uncounted =
-                ProviderAllocationGuard::new(self.providers.acquire_exact_connection_uncounted(provider_name));
-            if !matches!(uncounted.allocation(), ProviderAllocation::Exhausted) {
-                debug_if_enabled!(
-                    "HLS session continuation on pinned provider {} (uncounted) owner={}",
-                    sanitize_sensitive_info(provider_name),
-                    sanitize_sensitive_info(params.session_owner().unwrap_or("?"))
-                );
-                return Some(self.register_allocation(uncounted.take(), params));
-            }
-        }
         let mut allocation = ProviderAllocationGuard::new(
             self.providers.acquire_exact_connection_with_grace_override(provider_name, allow_grace),
         );
         if matches!(allocation.allocation(), ProviderAllocation::Exhausted) {
+            // PATCH: a continuing live-HLS playback already holds a counted slot on this
+            // provider (its manifest/start request, Reserved pin). Its follow-up
+            // segment/manifest requests arrive here pinned (force_provider) and would
+            // 503 the whole session under max_connections: 1 ("Provider ... is
+            // exhausted" on every segment). Fall back to an uncounted allocation.
+            if let Some(handle) = self.try_uncounted_hls_continuation(provider_name, params) {
+                return Some(handle);
+            }
             return None;
         }
         if self.exceeds_reserved_capacity(provider_name, params.session_owner()) {
+            if let Some(handle) = self.try_uncounted_hls_continuation(provider_name, params) {
+                return Some(handle);
+            }
             return None;
         }
         Some(self.register_allocation(allocation.take(), params))
+    }
+
+    /// PATCH: uncounted allocation for a live-HLS continuation whose owner actively holds
+    /// the counted slot on `provider_name` (Reserved pin). A fresh session's first request
+    /// has no pin and still takes the counted slot; a mere affinity (lapsed lease) falls
+    /// back to the lineup — uncounted is only a last resort when the slot is taken, so at
+    /// most one counted slot per session is ever bypassed.
+    fn try_uncounted_hls_continuation(
+        &self,
+        provider_name: &Arc<str>,
+        params: &AcquireProviderParams<'_>,
+    ) -> Option<ProviderHandle> {
+        let is_hls_continuation = matches!(
+            params.lease.map(|l| l.kind),
+            Some(tuliprox_core::model::PlaybackKind::LiveHls)
+        ) && params.session_owner().is_some_and(|owner| {
+            matches!(
+                self.owner_provider_pin(provider_name, owner),
+                Some(OwnerProviderPin::Reserved(ref p)) if p == provider_name
+            )
+        });
+        if !is_hls_continuation {
+            return None;
+        }
+        let mut uncounted =
+            ProviderAllocationGuard::new(self.providers.acquire_exact_connection_uncounted(provider_name));
+        if matches!(uncounted.allocation(), ProviderAllocation::Exhausted) {
+            return None;
+        }
+        debug_if_enabled!(
+            "HLS session continuation on pinned provider {} (uncounted) owner={}",
+            sanitize_sensitive_info(provider_name),
+            sanitize_sensitive_info(params.session_owner().unwrap_or("?"))
+        );
+        Some(self.register_allocation(uncounted.take(), params))
     }
 
     fn select_victim_from_index(
@@ -275,11 +301,9 @@ impl ActiveProviderManager {
                 // capacity: the lineup prefers any free slot over a grace over-allocation,
                 // so the preference must not force one either.
                 Some(OwnerProviderPin::Preferred(affinity_provider)) => {
-                    // PATCH: same as Reserved — during playback the pin is an affinity (TTL),
-                    // so HLS segment requests must stay uncounted there too.
-                    if let Some(handle) = try_uncounted(&affinity_provider) {
-                        return Some(handle);
-                    }
+                    // PATCH: no uncounted here — a lapsed-lease affinity must fall back to
+                    // the lineup (free slot on another account) rather than ride uncounted
+                    // over a full provider (429 risk). Only the Reserved pin below does.
                     if let Some(handle) =
                         self.acquire_exact_connection_inner_no_preempt(&affinity_provider, false, params)
                     {
@@ -298,15 +322,7 @@ impl ActiveProviderManager {
                     );
                 }
                 None => {
-                    // PATCH: no pin, but if a lease for this owner is still active somewhere,
-                    // the HLS continuation belongs to that provider and must stay uncounted.
-                    if is_hls_continuation {
-                        if let Some(affinity) = self.provider_affinity_for_owner(owner) {
-                            if let Some(handle) = try_uncounted(&affinity) {
-                                return Some(handle);
-                            }
-                        }
-                    }
+                    // PATCH: no uncounted without a Reserved pin — see Preferred above.
                 }
             }
         }
